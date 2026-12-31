@@ -1,0 +1,220 @@
+name: Build xPlorer native core
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build_native.yml
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Write the sources
+        shell: pwsh
+        run: |
+          @'
+          //! Folder tree totals for xPlorer. A scan is advanced in short steps, so the
+          //! caller decides when to stop and no thread or global state lives in here.
+
+          use std::fs::{self, ReadDir};
+          use std::panic::{catch_unwind, AssertUnwindSafe};
+          use std::path::PathBuf;
+          use std::time::{Duration, Instant};
+
+          const ABI_VERSION: i32 = 1;
+          const STATUS_DONE: i32 = 0;
+          const STATUS_MORE: i32 = 1;
+          const STATUS_HAS_LINKS: i32 = 2;
+          const STATUS_BAD_ARGUMENT: i32 = -1;
+          const STATUS_PANIC: i32 = -9;
+
+          #[repr(C)]
+          #[derive(Clone, Copy, Default)]
+          pub struct Totals {
+              pub bytes: u64,
+              pub files: u64,
+              pub dirs: u64,
+          }
+
+          pub struct Scan {
+              pending: Vec<PathBuf>,
+              current: Option<ReadDir>,
+              recurse: bool,
+              totals: Totals,
+          }
+
+          impl Scan {
+              fn step(&mut self, budget: Duration) -> i32 {
+                  let started = Instant::now();
+                  loop {
+                      if started.elapsed() >= budget {
+                          return STATUS_MORE;
+                      }
+                      if self.current.is_none() {
+                          let Some(folder) = self.pending.pop() else {
+                              return STATUS_DONE;
+                          };
+                          self.current = fs::read_dir(folder).ok();
+                          continue;
+                      }
+                      let Some(Ok(entry)) = self.current.as_mut().and_then(Iterator::next) else {
+                          self.current = None;
+                          continue;
+                      };
+                      let Ok(kind) = entry.file_type() else {
+                          continue;
+                      };
+                      // Links and junctions are counted differently by the Python code,
+                      // so the whole scan is handed back to it.
+                      if kind.is_symlink() {
+                          return STATUS_HAS_LINKS;
+                      }
+                      if kind.is_dir() {
+                          self.totals.dirs += 1;
+                          if self.recurse {
+                              self.pending.push(entry.path());
+                          }
+                      } else if let Ok(info) = entry.metadata() {
+                          self.totals.files += 1;
+                          self.totals.bytes += info.len();
+                      }
+                  }
+              }
+          }
+
+          #[no_mangle]
+          pub extern "C" fn xp_abi_version() -> i32 {
+              ABI_VERSION
+          }
+
+          /// Returns null when the path is not valid UTF-8 or the folder cannot be read.
+          ///
+          /// # Safety
+          /// `path` must point to `length` readable bytes.
+          #[no_mangle]
+          pub unsafe extern "C" fn xp_scan_open(path: *const u8, length: u32, recurse: i32) -> *mut Scan {
+              if path.is_null() {
+                  return std::ptr::null_mut();
+              }
+              let raw = unsafe { std::slice::from_raw_parts(path, length as usize) };
+              catch_unwind(|| {
+                  let text = std::str::from_utf8(raw).ok()?;
+                  let current = fs::read_dir(text).ok()?;
+                  Some(Box::into_raw(Box::new(Scan {
+                      pending: Vec::new(),
+                      current: Some(current),
+                      recurse: recurse != 0,
+                      totals: Totals::default(),
+                  })))
+              })
+              .ok()
+              .flatten()
+              .unwrap_or(std::ptr::null_mut())
+          }
+
+          /// # Safety
+          /// `scan` must come from `xp_scan_open` and `out` must point to a `Totals`.
+          /// One handle must not be used by two threads at once.
+          #[no_mangle]
+          pub unsafe extern "C" fn xp_scan_step(scan: *mut Scan, budget_ms: u32, out: *mut Totals) -> i32 {
+              if scan.is_null() || out.is_null() {
+                  return STATUS_BAD_ARGUMENT;
+              }
+              let scan = unsafe { &mut *scan };
+              let budget = Duration::from_millis(u64::from(budget_ms));
+              let status = catch_unwind(AssertUnwindSafe(|| scan.step(budget))).unwrap_or(STATUS_PANIC);
+              unsafe { out.write(scan.totals) };
+              status
+          }
+
+          /// # Safety
+          /// `scan` must come from `xp_scan_open` and must not be used afterwards.
+          #[no_mangle]
+          pub unsafe extern "C" fn xp_scan_close(scan: *mut Scan) {
+              if !scan.is_null() {
+                  drop(unsafe { Box::from_raw(scan) });
+              }
+          }
+          '@ | Set-Content -Encoding utf8 xplorer_core.rs
+          @'
+          import ctypes, os, sys, tempfile, time
+
+          class Totals(ctypes.Structure):
+              _fields_ = [("bytes", ctypes.c_uint64), ("files", ctypes.c_uint64), ("dirs", ctypes.c_uint64)]
+
+          lib = ctypes.CDLL(os.path.abspath(sys.argv[1]))
+          lib.xp_abi_version.restype = ctypes.c_int32
+          lib.xp_scan_open.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32]
+          lib.xp_scan_open.restype = ctypes.c_void_p
+          lib.xp_scan_step.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(Totals)]
+          lib.xp_scan_step.restype = ctypes.c_int32
+          lib.xp_scan_close.argtypes = [ctypes.c_void_p]
+          lib.xp_scan_close.restype = None
+
+          def rust(path):
+              raw = path.encode("utf-8")
+              handle = lib.xp_scan_open(raw, len(raw), 1)
+              assert handle, "open failed"
+              totals = Totals()
+              status = 1
+              while status == 1:
+                  status = lib.xp_scan_step(handle, 50, ctypes.byref(totals))
+              lib.xp_scan_close(handle)
+              return status, (totals.bytes, totals.files, totals.dirs)
+
+          def python(path):
+              size = files = dirs = 0
+              for root, subFolders, names in os.walk(path):
+                  dirs += len(subFolders)
+                  files += len(names)
+                  size += sum(os.path.getsize(os.path.join(root, n)) for n in names)
+              return size, files, dirs
+
+          assert lib.xp_abi_version() == 1
+          root = tempfile.mkdtemp()
+          for i in range(200):
+              folder = os.path.join(root, "folder \u0e44\u0e17\u0e22 %d" % i)
+              os.mkdir(folder)
+              for j in range(100):
+                  with open(os.path.join(folder, "file %d \u00e9.bin" % j), "wb") as f:
+                      f.write(b"x" * j)
+          python(root)
+          started = time.perf_counter()
+          expected = python(root)
+          pythonSeconds = time.perf_counter() - started
+          started = time.perf_counter()
+          status, found = rust(root)
+          rustSeconds = time.perf_counter() - started
+          assert (status, found) == (0, expected), (status, found, expected)
+          if os.name == "nt":
+              import _winapi
+              _winapi.CreateJunction(os.path.join(root, os.listdir(root)[0]), os.path.join(root, "junction"))
+              assert rust(root)[0] == 2, "junction not reported"
+          print("PASSED %d-bit: 20000 files, Python %.3f s, Rust %.3f s" % (64 if sys.maxsize > 2**32 else 32, pythonSeconds, rustSeconds))
+          '@ | Set-Content -Encoding utf8 test_core.py
+      - name: Build both DLL files
+        shell: pwsh
+        run: |
+          rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force dist/globalPlugins/xPlorer/libs/x86 | Out-Null
+          rustc --edition 2021 --crate-type cdylib --crate-name xplorer_core --target i686-pc-windows-msvc -C opt-level=3 -C lto -C strip=symbols -C target-feature=+crt-static -o dist/globalPlugins/xPlorer/libs/x86/xplorer_core.dll xplorer_core.rs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory -Force dist/globalPlugins/xPlorer/libs/x64 | Out-Null
+          rustc --edition 2021 --crate-type cdylib --crate-name xplorer_core --target x86_64-pc-windows-msvc -C opt-level=3 -C lto -C strip=symbols -C target-feature=+crt-static -o dist/globalPlugins/xPlorer/libs/x64/xplorer_core.dll xplorer_core.rs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          architecture: x64
+      - name: Test the 64-bit DLL
+        run: python test_core.py dist/globalPlugins/xPlorer/libs/x64/xplorer_core.dll
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          architecture: x86
+      - name: Test the 32-bit DLL
+        run: python test_core.py dist/globalPlugins/xPlorer/libs/x86/xplorer_core.dll
+      - uses: actions/upload-artifact@v6
+        with:
+          name: xplorer_core
+          path: dist
+          if-no-files-found: error
