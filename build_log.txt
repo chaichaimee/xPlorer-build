@@ -1,0 +1,3 @@
+PASSED 64-bit: 20000 files, Python 0.442 s, Rust 0.011 s
+PASSED 32-bit: 20000 files, Python 0.659 s, Rust 0.012 s
+result: success
