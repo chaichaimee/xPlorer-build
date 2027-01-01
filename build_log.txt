@@ -1,3 +1,43 @@
-PASSED 64-bit: 20000 files, Python 0.442 s, Rust 0.011 s
-PASSED 32-bit: 20000 files, Python 0.659 s, Rust 0.012 s
+core version 2
+    Updating crates.io index
+     Locking 9 packages to highest compatible versions
+ Downloading crates ...
+  Downloaded cfg-if v1.0.5
+  Downloaded adler2 v2.0.1
+  Downloaded adler32furious v0.1.3
+  Downloaded simd-adler32 v0.3.10
+  Downloaded zlib-rs v0.6.10
+  Downloaded miniz_oxide v0.9.1
+  Downloaded crc32fast v1.5.6
+  Downloaded flate2 v1.2.0
+  Downloaded sirocco v0.4.3
+   Compiling crc32fast v1.5.6
+   Compiling adler2 v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling simd-adler32 v0.3.10
+   Compiling miniz_oxide v0.9.1
+   Compiling flate2 v1.2.0
+   Compiling xplorer_core v2.0.0 (D:\a\xPlorer-build\xPlorer-build)
+    Finished `release` profile [optimized] target(s) in 25.67s
+   Compiling crc32fast v1.5.6
+   Compiling adler2 v2.0.1
+   Compiling simd-adler32 v0.3.10
+   Compiling cfg-if v1.0.5
+   Compiling miniz_oxide v0.9.1
+   Compiling flate2 v1.2.0
+   Compiling xplorer_core v2.0.0 (D:\a\xPlorer-build\xPlorer-build)
+    Finished `release` profile [optimized] target(s) in 7.56s
+xPlorer: native core loaded
+xPlorer: links or junctions below C:\Users\RUNNER~1\AppData\Local\Temp\tmpfiomlhbd\tree, using Python
+scan ok: Python 0.147 s, Rust 0.009 s
+zip ok: content, unicode names, empty folder, cancel, failure, 70000 entries
+zip ok: file over 4 GB
+compress 208 MB: Python 1.91 s 10244075 bytes, Rust 0.75 s 10075077 bytes, 4 cores
+PASSED 64-bit
+xPlorer: native core loaded
+xPlorer: links or junctions below C:\Users\RUNNER~1\AppData\Local\Temp\tmppizrsck6\tree, using Python
+scan ok: Python 0.300 s, Rust 0.009 s
+zip ok: content, unicode names, empty folder, cancel, failure, 70000 entries
+compress 208 MB: Python 2.05 s 10244075 bytes, Rust 0.91 s 10075077 bytes, 4 cores
+PASSED 32-bit
 result: success
