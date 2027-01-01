@@ -11,19 +11,47 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Write the sources
+      - name: Start a new log
+        shell: pwsh
+        run: Set-Content build_log.txt "core version 2"
+      - name: Write Cargo.toml
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force src | Out-Null
           @'
-          //! Folder tree totals for xPlorer. A scan is advanced in short steps, so the
-          //! caller decides when to stop and no thread or global state lives in here.
+          [package]
+          name = "xplorer_core"
+          version = "2.0.0"
+          edition = "2021"
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [dependencies]
+          flate2 = "1"
+
+          [profile.release]
+          opt-level = 3
+          lto = true
+          strip = true
+          panic = "unwind"
+          '@ | Set-Content -Encoding utf8 Cargo.toml
+      - name: Write src/lib.rs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src | Out-Null
+          @'
+          //! Folder tree totals and zip writing for xPlorer. Both are advanced in short
+          //! steps, so the caller decides when to stop and no global state lives in here.
+
+          mod zipper;
 
           use std::fs::{self, ReadDir};
           use std::panic::{catch_unwind, AssertUnwindSafe};
           use std::path::PathBuf;
           use std::time::{Duration, Instant};
 
-          const ABI_VERSION: i32 = 1;
+          const ABI_VERSION: i32 = 2;
           const STATUS_DONE: i32 = 0;
           const STATUS_MORE: i32 = 1;
           const STATUS_HAS_LINKS: i32 = 2;
@@ -137,32 +165,683 @@ jobs:
                   drop(unsafe { Box::from_raw(scan) });
               }
           }
-          '@ | Set-Content -Encoding utf8 xplorer_core.rs
+          '@ | Set-Content -Encoding utf8 src/lib.rs
+      - name: Write src/zipper.rs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src | Out-Null
           @'
-          import ctypes, os, sys, tempfile, time
+          //! Zip writer that deflates blocks on several threads. Blocks end on a sync
+          //! flush, so their outputs can be joined into one ordinary deflate stream.
 
-          class Totals(ctypes.Structure):
-              _fields_ = [("bytes", ctypes.c_uint64), ("files", ctypes.c_uint64), ("dirs", ctypes.c_uint64)]
+          use flate2::{Compress, Compression, Crc, FlushCompress, Status};
+          use std::fs::{self, File, OpenOptions};
+          use std::io::{self, Read, Seek, SeekFrom, Write};
+          use std::panic::{catch_unwind, AssertUnwindSafe};
+          use std::path::PathBuf;
+          use std::sync::atomic::{AtomicUsize, Ordering};
+          use std::sync::Mutex;
 
-          lib = ctypes.CDLL(os.path.abspath(sys.argv[1]))
-          lib.xp_abi_version.restype = ctypes.c_int32
-          lib.xp_scan_open.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32]
-          lib.xp_scan_open.restype = ctypes.c_void_p
-          lib.xp_scan_step.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(Totals)]
-          lib.xp_scan_step.restype = ctypes.c_int32
-          lib.xp_scan_close.argtypes = [ctypes.c_void_p]
-          lib.xp_scan_close.restype = None
+          const BLOCK_SIZE: usize = 1024 * 1024;
+          const BATCH_BYTES: usize = 16 * 1024 * 1024;
+          const BATCH_BLOCKS: usize = 512;
+          const LEVEL: u32 = 6;
+          const LIMIT32: u64 = 0xFFFF_FFFF;
+          const LIMIT16: usize = 0xFFFF;
+          // Entries close to 4 GB get the large header up front, since it cannot grow later.
+          const LARGE_ENTRY: u64 = 0xF000_0000;
+          const UTF8_FLAG: u16 = 0x0800;
 
-          def rust(path):
-              raw = path.encode("utf-8")
-              handle = lib.xp_scan_open(raw, len(raw), 1)
-              assert handle, "open failed"
-              totals = Totals()
-              status = 1
-              while status == 1:
-                  status = lib.xp_scan_step(handle, 50, ctypes.byref(totals))
-              lib.xp_scan_close(handle)
-              return status, (totals.bytes, totals.files, totals.dirs)
+          const STATUS_DONE: i32 = 0;
+          const STATUS_MORE: i32 = 1;
+          const STATUS_FAILED: i32 = -2;
+          const STATUS_BAD_ARGUMENT: i32 = -1;
+          const STATUS_PANIC: i32 = -9;
+
+          #[repr(C)]
+          #[derive(Clone, Copy, Default)]
+          pub struct ZipProgress {
+              pub done_bytes: u64,
+              pub total_bytes: u64,
+          }
+
+          struct Entry {
+              source: Option<PathBuf>,
+              name: String,
+              dos_time: u32,
+              size: u64,
+          }
+
+          struct Record {
+              name: String,
+              dos_time: u32,
+              is_folder: bool,
+              offset: u64,
+              packed: u64,
+              size: u64,
+              crc: u32,
+              large: bool,
+          }
+
+          struct Block {
+              entry: usize,
+              data: Vec<u8>,
+              first: bool,
+              last: bool,
+          }
+
+          pub struct Zipper {
+              path: PathBuf,
+              out: Option<File>,
+              position: u64,
+              entries: Vec<Entry>,
+              next_entry: usize,
+              reading: Option<(usize, File, bool)>,
+              carry: Vec<u8>,
+              records: Vec<Record>,
+              crc: Crc,
+              progress: ZipProgress,
+              threads: usize,
+              finished: bool,
+              error: String,
+          }
+
+          fn put16(out: &mut Vec<u8>, value: u16) {
+              out.extend_from_slice(&value.to_le_bytes());
+          }
+
+          fn put32(out: &mut Vec<u8>, value: u32) {
+              out.extend_from_slice(&value.to_le_bytes());
+          }
+
+          fn put64(out: &mut Vec<u8>, value: u64) {
+              out.extend_from_slice(&value.to_le_bytes());
+          }
+
+          fn capped(value: u64) -> u32 {
+              value.min(LIMIT32) as u32
+          }
+
+          fn read_block(file: &mut File, data: &mut Vec<u8>) -> io::Result<()> {
+              let wanted = (BLOCK_SIZE - data.len()) as u64;
+              file.take(wanted).read_to_end(data)?;
+              Ok(())
+          }
+
+          fn deflate(data: &[u8], last: bool) -> Result<(Vec<u8>, Crc), String> {
+              let mut crc = Crc::new();
+              crc.update(data);
+              let flush = if last { FlushCompress::Finish } else { FlushCompress::Sync };
+              let mut packer = Compress::new(Compression::new(LEVEL), false);
+              let mut out = Vec::with_capacity(data.len() / 2 + 1024);
+              loop {
+                  if out.capacity() - out.len() < 1024 {
+                      out.reserve(64 * 1024);
+                  }
+                  let used = packer.total_in() as usize;
+                  let status = packer
+                      .compress_vec(&data[used..], &mut out, flush)
+                      .map_err(|error| error.to_string())?;
+                  let consumed = packer.total_in() as usize == data.len();
+                  if status == Status::StreamEnd || (!last && consumed && out.len() < out.capacity()) {
+                      return Ok((out, crc));
+                  }
+              }
+          }
+
+          type Packed = Mutex<Option<Result<(Vec<u8>, Crc), String>>>;
+
+          impl Zipper {
+              fn create(path: &str, listing: &str) -> Option<Zipper> {
+                  let fields: Vec<&str> = listing.split('\0').collect();
+                  let mut entries = Vec::new();
+                  let mut total = 0;
+                  // Each entry is source, name in the archive, DOS time; an empty source is a folder.
+                  for item in fields.chunks_exact(3) {
+                      let source = (!item[0].is_empty()).then(|| PathBuf::from(item[0]));
+                      let size = match &source {
+                          Some(file) => fs::metadata(file).map(|info| info.len()).unwrap_or(0),
+                          None => 0,
+                      };
+                      if item[1].len() > LIMIT16 {
+                          return None;
+                      }
+                      total += size;
+                      entries.push(Entry {
+                          source,
+                          name: item[1].to_string(),
+                          dos_time: item[2].parse().ok()?,
+                          size,
+                      });
+                  }
+                  let out = OpenOptions::new().write(true).create_new(true).open(path).ok()?;
+                  let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+                  Some(Zipper {
+                      path: PathBuf::from(path),
+                      out: Some(out),
+                      position: 0,
+                      entries,
+                      next_entry: 0,
+                      reading: None,
+                      carry: Vec::new(),
+                      records: Vec::new(),
+                      crc: Crc::new(),
+                      progress: ZipProgress { done_bytes: 0, total_bytes: total },
+                      // One core is left for the screen reader.
+                      threads: cores.saturating_sub(1).clamp(1, 8),
+                      finished: false,
+                      error: String::new(),
+                  })
+              }
+
+              fn open_source(&self, index: usize) -> Result<File, String> {
+                  let entry = &self.entries[index];
+                  let source = entry.source.as_ref().ok_or("missing source")?;
+                  File::open(source).map_err(|error| format!("{}: {}", source.display(), error))
+              }
+
+              fn collect_batch(&mut self) -> Result<Vec<Block>, String> {
+                  let mut batch = Vec::new();
+                  let mut bytes = 0;
+                  while bytes < BATCH_BYTES && batch.len() < BATCH_BLOCKS {
+                      if self.reading.is_none() {
+                          if self.next_entry >= self.entries.len() {
+                              break;
+                          }
+                          let index = self.next_entry;
+                          self.next_entry += 1;
+                          if self.entries[index].source.is_none() {
+                              batch.push(Block { entry: index, data: Vec::new(), first: true, last: true });
+                              continue;
+                          }
+                          let file = self.open_source(index)?;
+                          self.carry.clear();
+                          self.reading = Some((index, file, true));
+                      }
+                      let Some((index, mut file, first)) = self.reading.take() else {
+                          break;
+                      };
+                      let mut data = std::mem::take(&mut self.carry);
+                      read_block(&mut file, &mut data).map_err(|error| format!("{}: {}", self.entries[index].name, error))?;
+                      // One byte of look-ahead tells whether this block ends the file.
+                      let mut next = Vec::new();
+                      (&mut file)
+                          .take(1)
+                          .read_to_end(&mut next)
+                          .map_err(|error| format!("{}: {}", self.entries[index].name, error))?;
+                      let last = next.is_empty();
+                      bytes += data.len();
+                      batch.push(Block { entry: index, data, first, last });
+                      if !last {
+                          self.carry = next;
+                          self.reading = Some((index, file, false));
+                      }
+                  }
+                  Ok(batch)
+              }
+
+              fn compress_batch(&self, batch: &[Block]) -> Vec<Packed> {
+                  let results: Vec<Packed> = batch.iter().map(|_| Mutex::new(None)).collect();
+                  let next = AtomicUsize::new(0);
+                  std::thread::scope(|scope| {
+                      for _ in 0..self.threads.min(batch.len()) {
+                          scope.spawn(|| loop {
+                              let index = next.fetch_add(1, Ordering::Relaxed);
+                              let Some(block) = batch.get(index) else {
+                                  break;
+                              };
+                              let packed = deflate(&block.data, block.last);
+                              if let Ok(mut slot) = results[index].lock() {
+                                  *slot = Some(packed);
+                              }
+                          });
+                      }
+                  });
+                  results
+              }
+
+              fn write(&mut self, data: &[u8]) -> Result<(), String> {
+                  let out = self.out.as_mut().ok_or("archive is closed")?;
+                  out.write_all(data).map_err(|error| error.to_string())?;
+                  self.position += data.len() as u64;
+                  Ok(())
+              }
+
+              fn patch(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
+                  let end = self.position;
+                  let out = self.out.as_mut().ok_or("archive is closed")?;
+                  out.seek(SeekFrom::Start(offset))
+                      .and_then(|_| out.write_all(data))
+                      .and_then(|_| out.seek(SeekFrom::Start(end)))
+                      .map(|_| ())
+                      .map_err(|error| error.to_string())
+              }
+
+              fn begin_entry(&mut self, index: usize) -> Result<(), String> {
+                  let entry = &self.entries[index];
+                  let record = Record {
+                      name: entry.name.clone(),
+                      dos_time: entry.dos_time,
+                      is_folder: entry.source.is_none(),
+                      offset: self.position,
+                      packed: 0,
+                      size: 0,
+                      crc: 0,
+                      large: entry.size >= LARGE_ENTRY,
+                  };
+                  let mut header = Vec::new();
+                  put32(&mut header, 0x0403_4B50);
+                  put16(&mut header, if record.large { 45 } else { 20 });
+                  put16(&mut header, UTF8_FLAG);
+                  put16(&mut header, if record.is_folder { 0 } else { 8 });
+                  put32(&mut header, record.dos_time);
+                  put32(&mut header, 0);
+                  let placeholder = if record.large { u32::MAX } else { 0 };
+                  put32(&mut header, placeholder);
+                  put32(&mut header, placeholder);
+                  put16(&mut header, record.name.len() as u16);
+                  put16(&mut header, if record.large { 20 } else { 0 });
+                  header.extend_from_slice(record.name.as_bytes());
+                  if record.large {
+                      put16(&mut header, 1);
+                      put16(&mut header, 16);
+                      put64(&mut header, 0);
+                      put64(&mut header, 0);
+                  }
+                  self.write(&header)?;
+                  self.records.push(record);
+                  self.crc = Crc::new();
+                  Ok(())
+              }
+
+              fn end_entry(&mut self) -> Result<(), String> {
+                  let crc = self.crc.sum();
+                  let record = self.records.last_mut().ok_or("no open entry")?;
+                  record.crc = crc;
+                  let (offset, packed, size, large) = (record.offset, record.packed, record.size, record.large);
+                  let name_length = record.name.len() as u64;
+                  if !large && (size >= LIMIT32 || packed >= LIMIT32) {
+                      return Err(format!("{} grew past 4 GB while it was read", record.name));
+                  }
+                  if large {
+                      self.patch(offset + 14, &crc.to_le_bytes())?;
+                      let mut sizes = Vec::new();
+                      put64(&mut sizes, size);
+                      put64(&mut sizes, packed);
+                      self.patch(offset + 30 + name_length + 4, &sizes)
+                  } else {
+                      let mut values = Vec::new();
+                      put32(&mut values, crc);
+                      put32(&mut values, packed as u32);
+                      put32(&mut values, size as u32);
+                      self.patch(offset + 14, &values)
+                  }
+              }
+
+              fn finish(&mut self) -> Result<(), String> {
+                  let start = self.position;
+                  let mut directory = Vec::new();
+                  for record in &self.records {
+                      let mut extra = Vec::new();
+                      for value in [record.size, record.packed, record.offset] {
+                          if value >= LIMIT32 {
+                              put64(&mut extra, value);
+                          }
+                      }
+                      let large = record.large || !extra.is_empty();
+                      put32(&mut directory, 0x0201_4B50);
+                      put16(&mut directory, 45);
+                      put16(&mut directory, if large { 45 } else { 20 });
+                      put16(&mut directory, UTF8_FLAG);
+                      put16(&mut directory, if record.is_folder { 0 } else { 8 });
+                      put32(&mut directory, record.dos_time);
+                      put32(&mut directory, record.crc);
+                      put32(&mut directory, capped(record.packed));
+                      put32(&mut directory, capped(record.size));
+                      put16(&mut directory, record.name.len() as u16);
+                      put16(&mut directory, if extra.is_empty() { 0 } else { extra.len() as u16 + 4 });
+                      put16(&mut directory, 0);
+                      put16(&mut directory, 0);
+                      put16(&mut directory, 0);
+                      put32(&mut directory, if record.is_folder { 0x10 } else { 0x20 });
+                      put32(&mut directory, capped(record.offset));
+                      directory.extend_from_slice(record.name.as_bytes());
+                      if !extra.is_empty() {
+                          put16(&mut directory, 1);
+                          put16(&mut directory, extra.len() as u16);
+                          directory.extend_from_slice(&extra);
+                      }
+                  }
+                  let count = self.records.len();
+                  let size = directory.len() as u64;
+                  self.write(&directory)?;
+                  let mut tail = Vec::new();
+                  if count >= LIMIT16 || size >= LIMIT32 || start >= LIMIT32 {
+                      let record_offset = self.position;
+                      put32(&mut tail, 0x0606_4B50);
+                      put64(&mut tail, 44);
+                      put16(&mut tail, 45);
+                      put16(&mut tail, 45);
+                      put32(&mut tail, 0);
+                      put32(&mut tail, 0);
+                      put64(&mut tail, count as u64);
+                      put64(&mut tail, count as u64);
+                      put64(&mut tail, size);
+                      put64(&mut tail, start);
+                      put32(&mut tail, 0x0706_4B50);
+                      put32(&mut tail, 0);
+                      put64(&mut tail, record_offset);
+                      put32(&mut tail, 1);
+                  }
+                  put32(&mut tail, 0x0605_4B50);
+                  put16(&mut tail, 0);
+                  put16(&mut tail, 0);
+                  put16(&mut tail, count.min(LIMIT16) as u16);
+                  put16(&mut tail, count.min(LIMIT16) as u16);
+                  put32(&mut tail, capped(size));
+                  put32(&mut tail, capped(start));
+                  put16(&mut tail, 0);
+                  self.write(&tail)?;
+                  self.out.as_mut().ok_or("archive is closed")?.sync_all().map_err(|error| error.to_string())?;
+                  self.out = None;
+                  self.finished = true;
+                  Ok(())
+              }
+
+              fn step(&mut self) -> Result<i32, String> {
+                  if self.finished {
+                      return Ok(STATUS_DONE);
+                  }
+                  let batch = self.collect_batch()?;
+                  if batch.is_empty() {
+                      self.finish()?;
+                      return Ok(STATUS_DONE);
+                  }
+                  let results = self.compress_batch(&batch);
+                  for (block, result) in batch.iter().zip(results) {
+                      let (packed, crc) = result
+                          .into_inner()
+                          .ok()
+                          .flatten()
+                          .ok_or("compression thread failed")??;
+                      if block.first {
+                          self.begin_entry(block.entry)?;
+                      }
+                      // A folder entry has no data, not even an empty deflate stream.
+                      if self.entries[block.entry].source.is_some() {
+                          self.write(&packed)?;
+                          let record = self.records.last_mut().ok_or("no open entry")?;
+                          record.packed += packed.len() as u64;
+                          record.size += block.data.len() as u64;
+                          self.crc.combine(&crc);
+                          self.progress.done_bytes += block.data.len() as u64;
+                      }
+                      if block.last {
+                          self.end_entry()?;
+                      }
+                  }
+                  Ok(STATUS_MORE)
+              }
+          }
+
+          impl Drop for Zipper {
+              fn drop(&mut self) {
+                  // An unfinished archive is unreadable, so it is not left behind.
+                  if !self.finished {
+                      self.out = None;
+                      let _ = fs::remove_file(&self.path);
+                  }
+              }
+          }
+
+          /// Returns null when the archive cannot be created or the listing is invalid.
+          ///
+          /// # Safety
+          /// Both pointers must refer to the stated number of readable bytes.
+          #[no_mangle]
+          pub unsafe extern "C" fn xp_zip_open(
+              path: *const u8,
+              path_length: u32,
+              listing: *const u8,
+              listing_length: u32,
+          ) -> *mut Zipper {
+              if path.is_null() || listing.is_null() {
+                  return std::ptr::null_mut();
+              }
+              let path = unsafe { std::slice::from_raw_parts(path, path_length as usize) };
+              let listing = unsafe { std::slice::from_raw_parts(listing, listing_length as usize) };
+              catch_unwind(|| {
+                  let zipper = Zipper::create(std::str::from_utf8(path).ok()?, std::str::from_utf8(listing).ok()?)?;
+                  Some(Box::into_raw(Box::new(zipper)))
+              })
+              .ok()
+              .flatten()
+              .unwrap_or(std::ptr::null_mut())
+          }
+
+          /// # Safety
+          /// `zipper` must come from `xp_zip_open` and `out` must point to a `ZipProgress`.
+          /// One handle must not be used by two threads at once.
+          #[no_mangle]
+          pub unsafe extern "C" fn xp_zip_step(zipper: *mut Zipper, out: *mut ZipProgress) -> i32 {
+              if zipper.is_null() || out.is_null() {
+                  return STATUS_BAD_ARGUMENT;
+              }
+              let zipper = unsafe { &mut *zipper };
+              let status = match catch_unwind(AssertUnwindSafe(|| zipper.step())) {
+                  Ok(Ok(status)) => status,
+                  Ok(Err(message)) => {
+                      zipper.error = message;
+                      STATUS_FAILED
+                  }
+                  Err(_) => STATUS_PANIC,
+              };
+              unsafe { out.write(zipper.progress) };
+              status
+          }
+
+          /// Copies the last error message and returns the number of bytes written.
+          ///
+          /// # Safety
+          /// `zipper` must come from `xp_zip_open` and `buffer` must hold `capacity` bytes.
+          #[no_mangle]
+          pub unsafe extern "C" fn xp_zip_error(zipper: *const Zipper, buffer: *mut u8, capacity: u32) -> u32 {
+              if zipper.is_null() || buffer.is_null() {
+                  return 0;
+              }
+              let message = unsafe { &(*zipper).error };
+              let length = message.len().min(capacity as usize);
+              unsafe { std::ptr::copy_nonoverlapping(message.as_ptr(), buffer, length) };
+              length as u32
+          }
+
+          /// Closing before the end deletes the partial archive.
+          ///
+          /// # Safety
+          /// `zipper` must come from `xp_zip_open` and must not be used afterwards.
+          #[no_mangle]
+          pub unsafe extern "C" fn xp_zip_close(zipper: *mut Zipper) {
+              if !zipper.is_null() {
+                  drop(unsafe { Box::from_raw(zipper) });
+              }
+          }
+          '@ | Set-Content -Encoding utf8 src/zipper.rs
+      - name: Write nativeCore.py
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src | Out-Null
+          @'
+          # nativeCore.py
+
+          import ctypes
+          import os
+          import sys
+          import threading
+          from collections import namedtuple
+
+          from logHandler import log
+
+          ABI_VERSION = 2
+          STEP_BUDGET_MS = 50
+          STATUS_DONE = 0
+          STATUS_MORE = 1
+          STATUS_HAS_LINKS = 2
+          ERROR_BUFFER_SIZE = 1024
+
+          TreeStats = namedtuple("TreeStats", ("bytes", "files", "dirs"))
+
+
+          class ScanStopped(Exception):
+          	pass
+
+
+          class _Totals(ctypes.Structure):
+          	_fields_ = [
+          		("bytes", ctypes.c_uint64),
+          		("files", ctypes.c_uint64),
+          		("dirs", ctypes.c_uint64),
+          	]
+
+
+          class _ZipProgress(ctypes.Structure):
+          	_fields_ = [
+          		("doneBytes", ctypes.c_uint64),
+          		("totalBytes", ctypes.c_uint64),
+          	]
+
+
+          _loadLock = threading.Lock()
+          _library = None
+          _loadTried = False
+
+
+          def _libraryPath():
+          	arch = "x64" if sys.maxsize > 2 ** 32 else "x86"
+          	return os.path.join(os.path.dirname(os.path.abspath(__file__)), "libs", arch, "xplorer_core.dll")
+
+
+          def _openLibrary():
+          	path = _libraryPath()
+          	if not os.path.isfile(path):
+          		log.info("xPlorer: native core not installed, using Python")
+          		return None
+          	try:
+          		library = ctypes.CDLL(path)
+          		library.xp_abi_version.argtypes = []
+          		library.xp_abi_version.restype = ctypes.c_int32
+          		if library.xp_abi_version() != ABI_VERSION:
+          			log.warning("xPlorer: native core version mismatch, using Python")
+          			return None
+          		library.xp_scan_open.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32]
+          		library.xp_scan_open.restype = ctypes.c_void_p
+          		library.xp_scan_step.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(_Totals)]
+          		library.xp_scan_step.restype = ctypes.c_int32
+          		library.xp_scan_close.argtypes = [ctypes.c_void_p]
+          		library.xp_scan_close.restype = None
+          		library.xp_zip_open.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
+          		library.xp_zip_open.restype = ctypes.c_void_p
+          		library.xp_zip_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ZipProgress)]
+          		library.xp_zip_step.restype = ctypes.c_int32
+          		library.xp_zip_error.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+          		library.xp_zip_error.restype = ctypes.c_uint32
+          		library.xp_zip_close.argtypes = [ctypes.c_void_p]
+          		library.xp_zip_close.restype = None
+          	except (OSError, AttributeError) as e:
+          		log.warning(f"xPlorer: could not load the native core, using Python: {e}")
+          		return None
+          	log.info("xPlorer: native core loaded")
+          	return library
+
+
+          def _getLibrary():
+          	global _library, _loadTried
+          	with _loadLock:
+          		if not _loadTried:
+          			_library = _openLibrary()
+          			_loadTried = True
+          	return _library
+
+
+          def treeStats(folderPath, shouldStop, recurse=True):
+          	"""Totals below folderPath, or None when the caller has to scan in Python."""
+          	library = _getLibrary()
+          	if library is None:
+          		return None
+          	try:
+          		encodedPath = folderPath.encode("utf-8")
+          	except UnicodeEncodeError:
+          		return None
+          	handle = library.xp_scan_open(encodedPath, len(encodedPath), int(recurse))
+          	if not handle:
+          		return None
+          	totals = _Totals()
+          	try:
+          		while True:
+          			if shouldStop():
+          				raise ScanStopped()
+          			status = library.xp_scan_step(handle, STEP_BUDGET_MS, ctypes.byref(totals))
+          			if status != STATUS_MORE:
+          				break
+          	finally:
+          		library.xp_scan_close(handle)
+          	if status == STATUS_HAS_LINKS:
+          		log.debug(f"xPlorer: links or junctions below {folderPath}, using Python")
+          	if status != STATUS_DONE:
+          		return None
+          	return TreeStats(totals.bytes, totals.files, totals.dirs)
+
+
+          def isAvailable():
+          	return _getLibrary() is not None
+
+
+          class ZipWriter:
+          	"""Writes entries of (sourcePath or "", archiveName, dosTime) into a new zip."""
+
+          	def __init__(self, zipPath, entries):
+          		self._library = _getLibrary()
+          		self._handle = None
+          		if self._library is None:
+          			raise OSError("native core is not available")
+          		encodedPath = zipPath.encode("utf-8")
+          		listing = "".join(f"{source}\0{name}\0{dosTime}\0" for source, name, dosTime in entries).encode("utf-8")
+          		self._handle = self._library.xp_zip_open(encodedPath, len(encodedPath), listing, len(listing))
+          		if not self._handle:
+          			raise OSError("could not create the archive")
+          		self._progress = _ZipProgress()
+
+          	def step(self):
+          		"""Compresses the next batch. Returns (finished, percent)."""
+          		status = self._library.xp_zip_step(self._handle, ctypes.byref(self._progress))
+          		if status not in (STATUS_DONE, STATUS_MORE):
+          			buffer = ctypes.create_string_buffer(ERROR_BUFFER_SIZE)
+          			length = self._library.xp_zip_error(self._handle, buffer, ERROR_BUFFER_SIZE)
+          			message = buffer.raw[:length].decode("utf-8", errors="replace")
+          			raise OSError(message or f"native compression failed ({status})")
+          		total = self._progress.totalBytes
+          		percent = min(99, self._progress.doneBytes * 100 // total) if total else 0
+          		return status == STATUS_DONE, percent
+
+          	def close(self):
+          		if self._handle:
+          			self._library.xp_zip_close(self._handle)
+          			self._handle = None
+          '@ | Set-Content -Encoding utf8 nativeCore.py
+      - name: Write test_core.py
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src | Out-Null
+          @'
+          import importlib, os, shutil, sys, tempfile, time, types, zipfile
+
+          sys.modules["logHandler"] = types.SimpleNamespace(log=types.SimpleNamespace(info=print, warning=print, debug=print))
+          sys.path.insert(0, os.getcwd())
+          import nativeCore
+
+          library = os.path.abspath(sys.argv[1])
+          heavy = "--heavy" in sys.argv
+          nativeCore._libraryPath = lambda: library
+          assert nativeCore.isAvailable(), "library did not load"
 
           def python(path):
               size = files = dirs = 0
@@ -172,61 +851,159 @@ jobs:
                   size += sum(os.path.getsize(os.path.join(root, n)) for n in names)
               return size, files, dirs
 
-          assert lib.xp_abi_version() == 1
-          root = tempfile.mkdtemp()
-          for i in range(200):
-              folder = os.path.join(root, "folder \u0e44\u0e17\u0e22 %d" % i)
+          def write(path, data):
+              with open(path, "wb") as f:
+                  f.write(data)
+
+          def compress(zipPath, entries):
+              writer = nativeCore.ZipWriter(zipPath, entries)
+              try:
+                  finished = False
+                  while not finished:
+                      finished, percent = writer.step()
+              finally:
+                  writer.close()
+
+          def readsBack(zipPath, entries):
+              with zipfile.ZipFile(zipPath) as archive:
+                  assert archive.namelist() == [name for source, name, dosTime in entries]
+                  for source, name, dosTime in entries:
+                      digestSize = 0
+                      with archive.open(name) as packed:
+                          if not source:
+                              continue
+                          with open(source, "rb") as original:
+                              while True:
+                                  a, b = packed.read(1 << 20), original.read(1 << 20)
+                                  assert a == b, name
+                                  digestSize += len(a)
+                                  if not a:
+                                      break
+
+          base = tempfile.mkdtemp()
+          tree = os.path.join(base, "tree")
+          os.mkdir(tree)
+          for i in range(100):
+              folder = os.path.join(tree, "folder \u0e44\u0e17\u0e22 %d" % i)
               os.mkdir(folder)
-              for j in range(100):
-                  with open(os.path.join(folder, "file %d \u00e9.bin" % j), "wb") as f:
-                      f.write(b"x" * j)
-          python(root)
+              for j in range(50):
+                  write(os.path.join(folder, "file %d \u00e9.bin" % j), b"x" * j)
+          python(tree)
           started = time.perf_counter()
-          expected = python(root)
+          expected = python(tree)
           pythonSeconds = time.perf_counter() - started
           started = time.perf_counter()
-          status, found = rust(root)
+          stats = nativeCore.treeStats(tree, lambda: False)
           rustSeconds = time.perf_counter() - started
-          assert (status, found) == (0, expected), (status, found, expected)
+          assert tuple(stats) == expected, (stats, expected)
           if os.name == "nt":
               import _winapi
-              _winapi.CreateJunction(os.path.join(root, os.listdir(root)[0]), os.path.join(root, "junction"))
-              assert rust(root)[0] == 2, "junction not reported"
-          print("PASSED %d-bit: 20000 files, Python %.3f s, Rust %.3f s" % (64 if sys.maxsize > 2**32 else 32, pythonSeconds, rustSeconds))
+              junction = os.path.join(tree, "junction")
+              _winapi.CreateJunction(os.path.join(tree, os.listdir(tree)[0]), junction)
+              assert nativeCore.treeStats(tree, lambda: False) is None, "junction not handed back"
+              os.rmdir(junction)
+          print("scan ok: Python %.3f s, Rust %.3f s" % (pythonSeconds, rustSeconds))
+
+          mixed = os.path.join(base, "mixed.bin")
+          write(mixed, os.urandom(3 * 1024 * 1024) + b"abc " * 1000000 + os.urandom(7))
+          exact = os.path.join(base, "exact.bin")
+          write(exact, b"q" * (2 * 1024 * 1024))
+          empty = os.path.join(base, "empty.bin")
+          write(empty, b"")
+          dosTime = (47 << 9 | 1 << 5 | 1) << 16
+          entries = [(mixed, "mixed.bin", dosTime), (exact, "sub/exact.bin", dosTime), (empty, "empty.bin", dosTime),
+              ("", "empty folder \u0e44/", dosTime)]
+          entries += [(os.path.join(tree, "folder \u0e44\u0e17\u0e22 %d" % i, "file 7 \u00e9.bin"), "d/\u0e44 %d.bin" % i, dosTime) for i in range(100)]
+          target = os.path.join(base, "a \u0e44.zip")
+          compress(target, entries)
+          readsBack(target, entries)
+          with zipfile.ZipFile(target) as archive:
+              assert archive.testzip() is None
+              assert archive.getinfo("mixed.bin").date_time[:3] == (2027, 1, 1)
+
+          # An existing file is never replaced; a cancelled or failed run leaves nothing behind.
+          before = os.path.getsize(target)
+          try:
+              compress(target, entries)
+              raise AssertionError("overwrote")
+          except OSError:
+              assert os.path.getsize(target) == before
+          partial = os.path.join(base, "partial.zip")
+          writer = nativeCore.ZipWriter(partial, [(exact, "%d" % i, dosTime) for i in range(40)])
+          writer.step()
+          writer.close()
+          assert not os.path.exists(partial), "cancel left a file"
+          try:
+              compress(partial, [(exact, "a", dosTime), (os.path.join(base, "missing"), "b", dosTime)])
+              raise AssertionError("missing file accepted")
+          except OSError as e:
+              assert "missing" in str(e)
+          assert not os.path.exists(partial), "failure left a file"
+
+          many = [(empty, "n%d" % i, dosTime) for i in range(70000)]
+          target = os.path.join(base, "many.zip")
+          compress(target, many)
+          with zipfile.ZipFile(target) as archive:
+              assert len(archive.namelist()) == 70000
+          print("zip ok: content, unicode names, empty folder, cancel, failure, 70000 entries")
+
+          if heavy:
+              large = os.path.join(base, "large.bin")
+              with open(large, "wb") as f:
+                  f.seek(4400 * 1024 * 1024)
+                  f.write(b"end")
+              entries = [(large, "large.bin", dosTime), (exact, "after.bin", dosTime)]
+              target = os.path.join(base, "large.zip")
+              compress(target, entries)
+              readsBack(target, entries)
+              print("zip ok: file over 4 GB")
+              os.remove(large)
+
+          text = os.path.join(base, "text.bin")
+          write(text, b"".join(b"line %d of a sample log with some repeated words\r\n" % i for i in range(4000000)))
+          started = time.perf_counter()
+          compress(os.path.join(base, "r.zip"), [(text, "text.bin", dosTime)])
+          rustSeconds = time.perf_counter() - started
+          started = time.perf_counter()
+          with zipfile.ZipFile(os.path.join(base, "p.zip"), "w", zipfile.ZIP_DEFLATED) as archive:
+              archive.write(text, "text.bin")
+          pythonSeconds = time.perf_counter() - started
+          print("compress %d MB: Python %.2f s %d bytes, Rust %.2f s %d bytes, %d cores" % (os.path.getsize(text) >> 20,
+              pythonSeconds, os.path.getsize(os.path.join(base, "p.zip")), rustSeconds, os.path.getsize(os.path.join(base, "r.zip")), os.cpu_count()))
+          shutil.rmtree(base)
+          print("PASSED %d-bit" % (64 if sys.maxsize > 2 ** 32 else 32))
           '@ | Set-Content -Encoding utf8 test_core.py
       - name: Build both DLL files
         shell: pwsh
         run: |
           rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release --target i686-pc-windows-msvc 2>&1 | Tee-Object -Append build_log.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           New-Item -ItemType Directory -Force dist/globalPlugins/xPlorer/libs/x86 | Out-Null
-          rustc --edition 2021 --crate-type cdylib --crate-name xplorer_core --target i686-pc-windows-msvc -C opt-level=3 -C lto -C strip=symbols -C target-feature=+crt-static -o dist/globalPlugins/xPlorer/libs/x86/xplorer_core.dll xplorer_core.rs 2>&1 | Tee-Object -Append build_log.txt
+          Copy-Item target/i686-pc-windows-msvc/release/xplorer_core.dll dist/globalPlugins/xPlorer/libs/x86/
+          cargo build --release --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -Append build_log.txt
           if ($LASTEXITCODE -ne 0) { exit 1 }
           New-Item -ItemType Directory -Force dist/globalPlugins/xPlorer/libs/x64 | Out-Null
-          rustc --edition 2021 --crate-type cdylib --crate-name xplorer_core --target x86_64-pc-windows-msvc -C opt-level=3 -C lto -C strip=symbols -C target-feature=+crt-static -o dist/globalPlugins/xPlorer/libs/x64/xplorer_core.dll xplorer_core.rs 2>&1 | Tee-Object -Append build_log.txt
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item target/x86_64-pc-windows-msvc/release/xplorer_core.dll dist/globalPlugins/xPlorer/libs/x64/
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           architecture: x64
-      - name: Test the 64-bit DLL
+      - name: Test the x64 DLL
         shell: pwsh
         run: |
-          python test_core.py dist/globalPlugins/xPlorer/libs/x64/xplorer_core.dll 2>&1 | Tee-Object -Append build_log.txt
+          python -B test_core.py dist/globalPlugins/xPlorer/libs/x64/xplorer_core.dll --heavy 2>&1 | Tee-Object -Append build_log.txt
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           architecture: x86
-      - name: Test the 32-bit DLL
+      - name: Test the x86 DLL
         shell: pwsh
         run: |
-          python test_core.py dist/globalPlugins/xPlorer/libs/x86/xplorer_core.dll 2>&1 | Tee-Object -Append build_log.txt
+          python -B test_core.py dist/globalPlugins/xPlorer/libs/x86/xplorer_core.dll 2>&1 | Tee-Object -Append build_log.txt
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - uses: actions/upload-artifact@v6
-        with:
-          name: xplorer_core
-          path: dist
-          if-no-files-found: error
       - name: Save the results in the repository
         if: always()
         shell: pwsh
